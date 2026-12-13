@@ -749,6 +749,7 @@ export type Database = {
       }
       dk_match_statements: {
         Row: {
+          explanation: Json | null
           id: string
           sort_order: number
           text: string
@@ -757,6 +758,7 @@ export type Database = {
           theme_slug: string | null
         }
         Insert: {
+          explanation?: Json | null
           id: string
           sort_order: number
           text: string
@@ -765,6 +767,7 @@ export type Database = {
           theme_slug?: string | null
         }
         Update: {
+          explanation?: Json | null
           id?: string
           sort_order?: number
           text?: string
