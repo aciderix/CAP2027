@@ -138,5 +138,98 @@ begin
   assert not has_function_privilege('anon', 'public.dk_import(jsonb, text)', 'execute'), 'anon ne doit pas importer';
 end $$;
 
+-- 8. Candidat ré-identifié par Demos Kratos (même slug, nouvel id).
+do $$
+declare
+  v_cand uuid;
+  v_other uuid;
+  r jsonb;
+begin
+  -- Fiche CAP 2027 de même slug : le trigger dk_link_candidate la relie à c1.
+  insert into public.candidates (slug) values ('cand-un') returning id into v_cand;
+  assert (select dk_candidate_id from public.dk_candidate_links where candidate_id = v_cand) = 'c1', 'lien initial';
+  -- Lien vers un candidat retiré de l'export sans remplaçant : doit rester.
+  insert into public.candidates (slug) values ('cand-parti') returning id into v_other;
+  insert into public.dk_candidate_links (candidate_id, dk_candidate_id) values (v_other, 'c-parti');
+
+  -- Seul le Match change d'id : c1 existe encore côté programmes, rien ne bouge.
+  r := public.dk_import(
+    jsonb_set(replace((select doc from fx where name = 'match_v2')::text, '"c1"', '"c9"')::jsonb,
+              '{meta,contentHash}', '"m-reid"'),
+    'demos-kratos-match-2026-12-12T00-00-00Z.json');
+  assert (r ->> 'candidates_relinked')::int = 0, format('match seul : %s', r);
+  assert (select dk_candidate_id from public.dk_candidate_links where candidate_id = v_cand) = 'c1', 'c1 encore présent';
+
+  -- Les programmes changent aussi : c1 a disparu partout, le lien suit c9.
+  r := public.dk_import(
+    jsonb_set(replace((select doc from fx where name = 'programmes_v2')::text, '"c1"', '"c9"')::jsonb,
+              '{meta,contentHash}', '"p-reid"'),
+    'demos-kratos-programmes-2026-12-12T00-00-00Z.json');
+  assert (r ->> 'candidates_relinked')::int = 1, format('programmes : %s', r);
+  assert (select dk_candidate_id from public.dk_candidate_links where candidate_id = v_cand) = 'c9', 'lien vers c9';
+  assert (select dk_candidate_id from public.dk_candidate_links where candidate_id = v_other) = 'c-parti',
+    'un candidat sans remplaçant garde son lien';
+  assert public.dk_relink_reidentified() = 0, 'idempotent';
+
+  -- Ordre inverse : programmes d'abord (c9 → c7) ; c9 reste dans le Match.
+  r := public.dk_import(
+    jsonb_set(replace((select doc from fx where name = 'programmes_v2')::text, '"c1"', '"c7"')::jsonb,
+              '{meta,contentHash}', '"p-reid2"'),
+    'demos-kratos-programmes-2026-12-13T00-00-00Z.json');
+  assert (r ->> 'candidates_relinked')::int = 0, format('programmes seul : %s', r);
+  assert (select dk_candidate_id from public.dk_candidate_links where candidate_id = v_cand) = 'c9', 'c9 encore présent';
+  r := public.dk_import(
+    jsonb_set(replace((select doc from fx where name = 'match_v2')::text, '"c1"', '"c7"')::jsonb,
+              '{meta,contentHash}', '"m-reid2"'),
+    'demos-kratos-match-2026-12-13T00-00-00Z.json');
+  assert (r ->> 'candidates_relinked')::int = 1, format('match : %s', r);
+  assert (select dk_candidate_id from public.dk_candidate_links where candidate_id = v_cand) = 'c7', 'lien vers c7';
+end $$;
+
+-- 9. Un nouvel id déjà relié à une autre fiche n'est pas pris (dk_candidate_id unique).
+do $$
+declare
+  v_a uuid;
+begin
+  insert into public.candidates (slug) values ('cand-a') returning id into v_a;
+  insert into public.dk_candidate_links (candidate_id, dk_candidate_id) values (v_a, 'ancien-a');
+  -- c7 (slug cand-un) est déjà relié ; on fait croire que cand-a a ce slug côté DK.
+  update public.dk_candidates set slug = 'cand-a' where id = 'c7';
+  update public.dk_match_candidates set slug = 'cand-a' where id = 'c7';
+  assert public.dk_relink_reidentified() = 0, 'id déjà relié ailleurs : pas de doublon';
+  assert (select dk_candidate_id from public.dk_candidate_links where candidate_id = v_a) = 'ancien-a';
+end $$;
+
+-- 10. Un lien posé à la main vers un id toujours présent n'est jamais déplacé,
+--     même si un autre candidat DK porte le slug de la fiche.
+do $$
+declare
+  v_m uuid;
+begin
+  insert into public.candidates (slug) values ('cand-m') returning id into v_m;
+  insert into public.dk_candidates (id, slug, full_name, measure_count, theme_counts, url)
+    values ('c-manu', 'autre-slug', 'Autre', 0, '{}', 'https://dk/c-manu');
+  insert into public.dk_match_candidates (id, slug, full_name, url)
+    values ('c-m', 'cand-m', 'Cand M', 'https://dk/c-m');
+  delete from public.dk_candidate_links where candidate_id = v_m;  -- lien auto éventuel du trigger
+  insert into public.dk_candidate_links (candidate_id, dk_candidate_id) values (v_m, 'c-manu');
+  assert public.dk_relink_reidentified() = 0, 'lien manuel (programmes) déplacé';
+  -- Même chose quand l'id manuel n'existe que dans le Match.
+  delete from public.dk_candidate_links where candidate_id = v_m;
+  delete from public.dk_candidates where id = 'c-manu';
+  insert into public.dk_match_candidates (id, slug, full_name, url)
+    values ('c-manu', 'autre-slug', 'Autre', 'https://dk/c-manu');
+  insert into public.dk_candidate_links (candidate_id, dk_candidate_id) values (v_m, 'c-manu');
+  assert public.dk_relink_reidentified() = 0, 'lien manuel (Match) déplacé';
+  assert (select dk_candidate_id from public.dk_candidate_links where candidate_id = v_m) = 'c-manu';
+end $$;
+
+-- 11. Droits de la fonction de reliaison.
+do $$
+begin
+  assert not has_function_privilege('anon', 'public.dk_relink_reidentified()', 'execute'), 'anon : pas de reliaison';
+  assert not has_function_privilege('authenticated', 'public.dk_relink_reidentified()', 'execute');
+end $$;
+
 select 'dk_import : tous les tests passent' as resultat;
 rollback;
